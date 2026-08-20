@@ -102,3 +102,264 @@
 |---|---|---|
 | **HTTPS / Let's Encrypt** | HTTP에 TLS 암호화를 더한 프로토콜 / 무료 SSL 인증서 발급 기관 | 평문 HTTP는 중간에서 도청·변조가 가능해서, 실서비스라면 암호화가 사실상 필수 |
 | **Docker / 컨테이너** | 앱과 실행 환경을 하나의 격리된 이미지로 패키징해 어디서든 동일하게 실행하는 기술 | EC2에 Nginx를 직접 설치하는 대신 컨테이너로 띄우면 환경 재현성과 배포 편의성이 올라감 |
+
+---
+
+## IAM 심화 학습
+
+### IAM 이름 풀이
+
+**I**dentity **A**nd **A**ccess **M**anagement — "신원(누구인지)"과 "접근 권한(뭘 할 수 있는지)"을 분리해서 관리하는 시스템. 신원을 나타내는 개체(User/Role)와 권한 내용을 정의하는 문서(Policy)가 따로 있고, 이 둘을 연결(attach)해야 비로소 뭔가를 할 수 있게 됨.
+
+### 핵심 구성요소 4가지
+
+```
+[신원 (Identity)]                [권한 (Permission)]
+
+  IAM User    ─┐
+               ├─ Policy 연결(attach) ──▶  AWS 리소스 접근 허용/거부
+  IAM Role    ─┘
+
+  IAM Group (User들을 묶은 것) ── Policy 연결 ──▶ 그룹에 속한 User 전원에게 일괄 적용
+```
+
+- **User**: 특정 사람/프로그램을 나타내는 고정 신원. 콘솔 로그인 비밀번호 같은 장기 자격증명을 가짐. 사람이 콘솔에 직접 로그인해서 작업할 때 적합 (이번 과제가 이 케이스).
+- **Group**: User를 묶어 정책을 일괄 적용하는 편의 기능. 이번 과제는 사용자 1명이라 필수는 아님.
+- **Role**: 고정 자격증명이 없고, 필요할 때 임시로 자격증명을 위임받아 쓰는 신원. 주로 AWS 서비스끼리(예: EC2 → S3) 접근할 때 사용.
+- **Policy**: "무엇을 할 수 있는가"를 적은 JSON 문서. User/Group/Role에 연결해야 효력이 생김.
+
+**주의**: "IAM User를 만든다"는 게 **AWS 계정을 새로 만드는 게 아니라**, 하나의 AWS 계정(결제 단위) 안에 로그인 가능한 하위 신원을 추가하는 것. AWS 계정과 IAM User는 서로 다른 레벨의 개념.
+
+### Policy의 구조
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "*",
+      "Condition": { }
+    }
+  ]
+}
+```
+
+- **Effect**: `Allow` 또는 `Deny`
+- **Action**: 허용/거부할 API 호출 (`서비스:동작` 형태)
+- **Resource**: 적용 대상 (특정 리소스 ARN 또는 전체 `*`)
+- **Condition**: (선택) 특정 조건에서만 적용
+
+VPC/Subnet 등을 "새로 만드는" 액션은 AWS 정책상 리소스 단위로 제한이 안 돼서 `Resource: "*"`를 쓸 수밖에 없음. 그래서 이번 과제의 최소 권한은 **Resource가 아니라 Action 목록 자체를 좁히는 방식**으로 구현.
+
+### Policy 종류
+
+| 종류 | 설명 | 특징 |
+|---|---|---|
+| AWS Managed Policy | AWS가 미리 만든 정책 (예: `AmazonEC2FullAccess`) | 빠르지만 필요 이상으로 넓을 수 있음 |
+| Customer Managed Policy | 직접 JSON으로 작성 | 정확히 필요한 만큼만, 재사용 가능 |
+| Inline Policy | 특정 User/Role 하나에만 직접 박아넣음 | 재사용 불가, 개체 삭제되면 같이 사라짐 |
+
+### 로그인 방식: 루트 vs IAM User
+
+| | 루트 계정 | IAM User |
+|---|---|---|
+| 식별 정보 | 가입 시 이메일 주소 | AWS 계정 ID(또는 별칭) + 사용자 이름 |
+| 로그인 URL | `signin.aws.amazon.com` (루트 사용자 선택) | `https://<계정ID 또는 별칭>.signin.aws.amazon.com/console` |
+| 평소 사용 | 결제 정보 변경 등 최소한의 용도로만 | 일상적인 콘솔 작업 전부 |
+
+계정 별칭(Account Alias)을 설정해두면 IAM User 로그인 URL이 숫자 대신 원하는 이름으로 깔끔해짐.
+
+---
+
+### 이번 과제용 최소 권한 정책 설계
+
+#### 단계별 권한 매핑
+
+| 카테고리 | 필요한 Action | 실제로 하는 일 | 어느 단계 |
+|---|---|---|---|
+| 조회(읽기) | `ec2:Describe*` | VPC/Subnet/SG/인스턴스/AMI 목록 조회 등 콘솔 화면 렌더링에 필요한 모든 읽기 호출 | 전 단계 공통 |
+| 네트워크 골격 | `CreateVpc`/`DeleteVpc` | VPC 생성/삭제 | 2단계, 8단계 |
+| | `CreateSubnet`/`DeleteSubnet` | 서브넷 생성/삭제 | 2단계, 8단계 |
+| | `CreateInternetGateway`/`DeleteInternetGateway` | IGW 객체 생성/삭제 | 2단계, 8단계 |
+| | `AttachInternetGateway`/`DetachInternetGateway` | IGW를 VPC에 붙이기/떼기 | 2단계, 8단계 |
+| | `CreateRouteTable`/`DeleteRouteTable` | 라우팅 테이블 생성/삭제 | 2단계, 8단계 |
+| | `CreateRoute`/`DeleteRoute` | `0.0.0.0/0 → IGW` 경로 추가/삭제 | 2단계, 8단계 |
+| | `AssociateRouteTable`/`DisassociateRouteTable` | 라우팅 테이블을 서브넷에 연결/해제 (Subnet이 "Public"이 되는 순간) | 2단계, 8단계 |
+| | `ModifySubnetAttribute` | 서브넷 속성 변경 (예: 퍼블릭 IPv4 자동 할당 켜기) | 2단계 |
+| 보안 그룹 | `CreateSecurityGroup`/`DeleteSecurityGroup` | SG 생성/삭제 | 3단계, 8단계 |
+| | `AuthorizeSecurityGroupIngress`/`RevokeSecurityGroupIngress` | 인바운드 허용 규칙(80, 22) 추가/제거 | 3단계 |
+| 인스턴스/키/볼륨 | `RunInstances`/`TerminateInstances` | EC2 생성/종료 | 4단계, 8단계 |
+| | `CreateKeyPair`/`DeleteKeyPair` | SSH 키페어 생성/삭제 | 4단계 |
+| | `DeleteVolume` | 종료 후 남을 수 있는 EBS 볼륨 정리 | 8단계 |
+| 태그 | `CreateTags` | 리소스에 Name 태그 붙이기 | 전 단계 |
+
+(Elastic IP를 쓴다면 `AllocateAddress`/`ReleaseAddress`/`AssociateAddress`/`DisassociateAddress` 추가 — 선택 사항)
+
+#### Action 이름의 동사 패턴
+
+| 동사 쌍 | 의미 | 예시 |
+|---|---|---|
+| `Create`/`Delete` | 리소스 생성/삭제 (기본 생명주기) | `CreateVpc` |
+| `Attach`/`Detach` | 독립된 두 리소스를 붙이고 뗌 | `AttachInternetGateway` |
+| `Associate`/`Disassociate` | 매핑 관계를 맺고 끊음 | `AssociateRouteTable` |
+| `Authorize`/`Revoke` | 허락하고 취소함 (SG 규칙 전용) | `AuthorizeSecurityGroupIngress` |
+| `Allocate`/`Release` | 풀(pool)에서 빌리고 반납함 | `AllocateAddress` |
+| `Run`/`Terminate` | 실행하고 완전히 끝냄 (인스턴스 전용) | `RunInstances` |
+| `Modify` | 생성/삭제가 아니라 이미 있는 리소스의 속성·설정만 바꿈 | `ModifySubnetAttribute` |
+| `Describe` | 조회만, 짝이 없음 (읽기 전용) | `DescribeVpcs` |
+
+#### 최종 커스텀 정책
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadOnlyDescribe",
+      "Effect": "Allow",
+      "Action": "ec2:Describe*",
+      "Resource": "*"
+    },
+    {
+      "Sid": "NetworkLifecycle",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:CreateVpc", "ec2:DeleteVpc",
+        "ec2:CreateSubnet", "ec2:DeleteSubnet",
+        "ec2:CreateInternetGateway", "ec2:DeleteInternetGateway",
+        "ec2:AttachInternetGateway", "ec2:DetachInternetGateway",
+        "ec2:CreateRouteTable", "ec2:DeleteRouteTable",
+        "ec2:CreateRoute", "ec2:DeleteRoute",
+        "ec2:AssociateRouteTable", "ec2:DisassociateRouteTable",
+        "ec2:ModifySubnetAttribute"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "SecurityGroupLifecycle",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:CreateSecurityGroup", "ec2:DeleteSecurityGroup",
+        "ec2:AuthorizeSecurityGroupIngress", "ec2:RevokeSecurityGroupIngress"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "InstanceKeyAndVolumeLifecycle",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:RunInstances", "ec2:TerminateInstances",
+        "ec2:CreateKeyPair", "ec2:DeleteKeyPair",
+        "ec2:DeleteVolume"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "Tagging",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+#### (심화, 선택) 인스턴스 타입까지 IAM으로 강제하기
+
+`Condition`으로 `t2.micro`/`t3.micro`가 아니면 아예 실행 자체를 막을 수 있음 — 사람이 실수로 큰 인스턴스를 켜는 것을 IAM 레벨에서 원천 차단:
+
+```json
+{
+  "Sid": "LaunchFreeTierOnly",
+  "Effect": "Allow",
+  "Action": "ec2:RunInstances",
+  "Resource": "arn:aws:ec2:ap-northeast-2:*:instance/*",
+  "Condition": {
+    "StringEquals": { "ec2:InstanceType": ["t2.micro", "t3.micro"] }
+  }
+},
+{
+  "Sid": "LaunchRequiredSupportingResources",
+  "Effect": "Allow",
+  "Action": "ec2:RunInstances",
+  "Resource": [
+    "arn:aws:ec2:ap-northeast-2:*:subnet/*",
+    "arn:aws:ec2:ap-northeast-2:*:network-interface/*",
+    "arn:aws:ec2:ap-northeast-2:*:security-group/*",
+    "arn:aws:ec2:ap-northeast-2::image/*",
+    "arn:aws:ec2:ap-northeast-2:*:key-pair/*",
+    "arn:aws:ec2:ap-northeast-2:*:volume/*"
+  ]
+}
+```
+
+`RunInstances`는 한 번에 여러 리소스(인스턴스/서브넷/이미지/SG/키페어/볼륨)를 동시에 건드리기 때문에, 조건은 `instance` 리소스에만 걸고 나머지는 별도 Statement로 허용해야 전체가 작동함. 과제 필수 요건은 아니고, 최소 권한을 얼마나 깊게 적용할 수 있는지 보여주는 예시.
+
+### 생각해볼 질문
+
+- 왜 Role이 아니라 User가 이번 과제에 더 맞는 선택일까?
+- `Resource: "*"`인데도 이걸 "최소 권한"이라고 부를 수 있는 이유는?
+- 이 IAM 사용자의 액세스 키가 깃허브에 실수로 올라갔다면, 공격자가 최대로 할 수 있는 피해는 뭘까?
+
+---
+
+## 진행 계획
+
+Subject.txt의 기능 요구사항을 학습 순서에 맞게 재배열한 단계별 계획. "어떻게 클릭하는지"는 일부러 안 적었음 — 콘솔에서 직접 찾아보면서 익히는 게 목적.
+
+### 0단계 — 사전 준비 ✅ 완료
+계정 생성, ap-northeast-2 리전 설정, $100 크레딧 등록.
+
+### 1단계 — IAM 최소 권한 사용자 만들기
+- **목표**: 앞으로 모든 작업을 루트 계정이 아닌 별도 IAM 사용자로 하기 위한 준비
+- **학습 목표**: IAM 사용자/정책의 관계, Managed Policy(예: AmazonEC2FullAccess) vs 직접 작성하는 Custom Policy(JSON)의 차이, "적당한 크기의 최소 권한"을 정하는 감각
+- **완료 조건**: 이 IAM 사용자로 로그인해서 EC2/VPC는 다루어지고, S3 같은 무관한 서비스는 막혀 있는지 확인
+- **생각해볼 질문**: 이 IAM 계정이 탈취당하면 공격자가 뭘 할 수 있고 뭘 못 하는가?
+
+> 이후 모든 단계는 여기서 만든 IAM 사용자로 로그인해서 진행 (루트 계정은 다시 안 씀)
+
+### 2단계 — VPC 네트워크 골격 구성
+- **목표**: VPC, Public Subnet, Internet Gateway, Route Table을 엮어서 "인터넷과 통하는 사설망" 완성
+- **학습 목표**: CIDR 블록 설계(예: VPC `10.0.0.0/16`, Subnet `10.0.1.0/24`), IGW를 "만드는 것"과 "VPC에 연결하는 것"이 별개 작업이라는 점, 가용 영역(AZ) 개념
+- **완료 조건**: Route Table에 `0.0.0.0/0 → IGW` 경로가 존재하고 Public Subnet에 연결(Associate)되어 있음
+- **생각해볼 질문**: IGW만 만들고 Route Table에 경로를 안 넣으면 무슨 일이 벌어지는가?
+
+### 3단계 — Security Group 설계
+- **목표**: EC2에 붙일 방화벽 규칙 정의
+- **학습 목표**: 인바운드/아웃바운드의 방향성, SG가 Stateful이라 응답 트래픽은 별도 아웃바운드 규칙 없이 자동 허용된다는 점, 내 공인 IP를 확인해서 규칙에 반영하는 법
+- **완료 조건**: 인바운드에 80(`0.0.0.0/0`)과 22(내 IP만) 두 규칙만 존재, 전체 포트 허용 규칙 없음
+- **생각해볼 질문**: 카페 와이파이 등으로 내 IP가 바뀌면 무슨 문제가 생기고 어떻게 대응해야 하는가?
+
+### 4단계 — EC2 생성 + 웹 서버 배포
+- **목표**: Public Subnet에 EC2를 띄우고 Nginx로 응답하게 만들기
+- **학습 목표**: 키페어 발급/보관 원칙, EC2 생성 시 VPC/Subnet/SG가 어떻게 연결되는지, SSH 기반 원격 서버 운영 기초
+- **완료 조건**: 인스턴스 내부에서 `curl http://localhost` → 200, `curl https://example.com` (아웃바운드) → 성공, `/health` 엔드포인트 준비
+- **생각해볼 질문**: 아웃바운드(나가는 통신)와 인바운드(들어오는 통신)는 왜 따로 통제되는가?
+
+### 5단계 — 외부 접속 검증 + 증빙 수집
+- **목표**: 로컬 PC 등 진짜 외부에서 접속이 되는지 증명
+- **학습 목표**: IGW → Route Table → SG → EC2, 이 체인 중 하나라도 빠지면 실패한다는 걸 몸으로 확인
+- **완료 조건**: 브라우저 접속(A) 또는 `/health` 호출(B) 중 택1로 정상 응답 확인, 스크린샷 확보, README.md에 방식·URL 기재
+
+### 6단계 — 아키텍처 다이어그램 작성
+- **목표**: 지금까지 만든 구조를 그림 1장으로 표현 (`docs/architecture.png`)
+- **학습 목표**: 머릿속 구조를 그림으로 옮기면서 빠뜨린 개념이 없는지 스스로 점검 — 일종의 "설명 가능성 테스트"
+- **생각해볼 질문**: 이 그림만 보고 모르는 사람이 트래픽 흐름을 이해할 수 있는가?
+
+### 7단계 — 트러블슈팅 최소 1건 기록
+- **목표**: 문제 상황을 증상→가설→검증→조치→결과→재발방지 형식으로 정리
+- **학습 목표**: 로그/에러 메시지를 근거로 원인을 좁혀가는 디버깅 사고방식
+- **할 일**: 실습 중 실제로 겪은 문제(SSH 안 됨, 80 안 열림 등)를 기록. 만약 한 번에 다 잘 됐다면 일부러 SG에서 80 포트를 잠깐 막아보고 "왜 안 되는지"를 재현해보는 것도 좋은 학습 방법
+- **완료 조건**: `docs/troubleshooting.md` 최소 1건
+
+### 8단계 — 리소스 정리 + 비용 확인
+- **목표**: 과금 위험 리소스 전부 제거
+- **학습 목표**: 리소스 간 삭제 순서/의존관계 (예: IGW는 VPC에서 detach 후 삭제 가능, EC2를 먼저 지워야 SG/Subnet/VPC 삭제 가능해짐)
+- **완료 조건**: `docs/cleanup-checklist.md` 작성 + Billing Dashboard에서 과금 항목 없음 확인
+- **생각해볼 질문**: 왜 EC2를 가장 먼저 지워야 나머지 리소스들을 지울 수 있는가?
+
+### 보너스 (선택) — HTTPS 또는 Docker
+- HTTPS: 서브도메인 연결 + Let's Encrypt 인증서 발급
+- Docker: EC2에 Docker 설치 후 Nginx를 컨테이너로 실행, `docker ps` + 외부 접속 스크린샷 2장
