@@ -28,7 +28,7 @@ AWS 위에 VPC로 격리된 네트워크를 직접 구성하고, 그 안에 EC2�
 - [x] 외부 접속 증빙 — 위 "외부 접속 검증" 섹션 + `screenshots/`
 - [x] 트러블슈팅 보고서 — [docs/troubleshooting.md](docs/troubleshooting.md)
 - [x] 아키텍처 다이어그램 — [docs/architecture.png](docs/architecture.png)
-- [ ] 리소스 정리 체크리스트 — [docs/cleanup-checklist.md](docs/cleanup-checklist.md) (문서는 작성됨, 실습 종료 후 실제 정리 진행 예정)
+- [x] 리소스 정리 체크리스트 — [docs/cleanup-checklist.md](docs/cleanup-checklist.md) (2026-08-24 실제 정리 완료)
 
 ## 주의해야 할 점
 
